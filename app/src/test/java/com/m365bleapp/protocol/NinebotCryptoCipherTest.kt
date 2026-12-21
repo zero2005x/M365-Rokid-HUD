@@ -28,16 +28,13 @@ class NinebotCryptoCipherTest {
     /**
      * Builds a plaintext frame, padding the payload to the minimum size.
      *
-     * Mirrors the Rust helper, which pads `body` up to `MIN_FRAME_LEN - 3` so the
-     * resulting frame is at least `MIN_FRAME_LEN`. Without the padding a short
-     * payload produces a frame the codec rejects, which is what an earlier version
-     * of this helper got wrong.
+     * Pad short test payloads to the four-byte SHU command size.
      *
      * The length byte is `payload + 6`: the six bytes the envelope adds are counted
      * in the header, matching the Rust builder.
      */
     private fun plainFrame(payload: ByteArray): ByteArray {
-        val body = payload.copyOf(maxOf(payload.size, NinebotCryptoCipher.MIN_FRAME_LEN - 3))
+        val body = payload.copyOf(maxOf(payload.size, 4))
         val out = ByteArray(3 + body.size)
         out[0] = NinebotCryptoCipher.SYNC[0]
         out[1] = NinebotCryptoCipher.SYNC[1]
@@ -287,7 +284,7 @@ class NinebotCryptoCipherTest {
     @Test
     fun `encrypt rejects a short frame`() {
         assertThrows(IllegalArgumentException::class.java) {
-            cipher().encrypt(ByteArray(NinebotCryptoCipher.MIN_FRAME_LEN - 1))
+            cipher().encrypt(byteArrayOf(0x5A, 0xA5.toByte(), 0, 0x3E, 0x20, 1))
         }
     }
 
@@ -327,10 +324,16 @@ class NinebotCryptoCipherTest {
     }
 
     @Test
-    fun `decrypt rejects a short frame`() {
-        assertThrows(IllegalArgumentException::class.java) {
-            cipher().decrypt(ByteArray(NinebotCryptoCipher.MIN_FRAME_LEN - 1))
+    fun `decrypt rejects truncated wire frames before consuming any cipher state`() {
+        val receiver = cipher()
+        val wire = cipher().encrypt(byteArrayOf(0x5A, 0xA5.toByte(), 0, 0x3E, 0x20, 1, 0))
+        for (size in 0..8) {
+            assertThrows(IllegalArgumentException::class.java) {
+                receiver.decrypt(wire.copyOf(size))
+            }
         }
+        assertTrue(receiver.isFirstFrame)
+        assertEquals(0, receiver.currentMsgIt)
     }
 
     @Test

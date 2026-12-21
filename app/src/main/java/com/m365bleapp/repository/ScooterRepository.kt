@@ -14,6 +14,9 @@ import com.m365bleapp.protocol.ModelOverrideStore
 import com.m365bleapp.protocol.EscTelemetryParser
 import io.github.zero2005x.pev.core.codec.xiaomi.XiaomiEscDecoder
 import io.github.zero2005x.pev.core.telemetry.FieldId
+import com.m365bleapp.protocol.NinebotCryptoCipher
+import com.m365bleapp.protocol.NinebotEncryptedReadSession
+import com.m365bleapp.protocol.PlaintextTelemetryMapper
 import com.m365bleapp.protocol.PlaintextRegisterSession
 import com.m365bleapp.protocol.ScooterModelRegistry
 import com.m365bleapp.ble.BleManager
@@ -464,7 +467,7 @@ class ScooterRepository private constructor(
     /**
      * Drives the NinebotCrypto `5B/5C/5D` pairing exchange (stage C2).
      *
-     * @return true once the scooter has acknowledged the UID.
+     * @return the session cipher after acknowledgement, or null on pairing failure.
      *
      * The state machine in [NinebotHandshake] decides what to send; this method
      * owns the radio and the clock. A timeout marks the stage failed rather than
@@ -474,7 +477,7 @@ class ScooterRepository private constructor(
     private suspend fun runNinebotHandshake(
         gatt: android.bluetooth.BluetoothGatt,
         advertisedName: ByteArray,
-    ): Boolean {
+    ): NinebotCryptoCipher? {
         val connection = capturedConnection()
         val stored = sharedPreferences.getString(gatt.device.address.uppercase() + "_nb_random", null)
         val chars = stored?.toCharArray()
@@ -533,12 +536,12 @@ class ScooterRepository private constructor(
 
             return if (handshake.isPaired) {
                 Log.i("ScooterRepo", "NinebotCrypto: paired")
-                true
+                handshake.cipher ?: error("Paired Ninebot without cipher")
             } else {
                 val reason = handshake.failureReason ?: "handshake did not complete"
                 Log.e("ScooterRepo", "NinebotCrypto: pairing failed: $reason")
                 connectionResources.ifCurrent(connection.value) { _connectionState.value = ConnectionState.Error("Pairing failed: $reason") }
-                false
+                null
             }
         } finally {
             connectionResources.ifCurrent(connection.value) { sensitiveHandshake = false }
@@ -975,23 +978,10 @@ class ScooterRepository private constructor(
                         _connectionState.value = ConnectionState.Handshaking(getString(R.string.connecting))
                     }
                     check(bleManager.enableNotifications(gatt, uartService, uartRx) { }) { UART_SUBSCRIPTION_FAILED }
-                    val paired = runNinebotHandshake(gatt, name)
-                    check(paired) { "Ninebot pairing failed" }
-                    connectionResources.ifCurrent(attempt) { _connectionState.value = ConnectionState.Ready }
-                    // The handshake installs the session cipher; the telemetry loop
-                    // still needs the fallback path until an encrypted plaintext loop
-                    // exists, which is the next piece of work.
-                    Log.i("ScooterRepo", "NinebotCrypto: paired; encrypted telemetry pending")
-                    startPlaintextTelemetryLoop(
-                        PlaintextRegisterSession(
-                            protocol = com.m365bleapp.protocol.FrameCodec.Protocol.P2,
-                            write = PlaintextRegisterSession.Write { frame ->
-                                writeChar(uartService, uartTx, frame, waitForResponse = false)
-                            },
-                        ),
-                        gatt,
-                        attemptContext,
-                    )
+                    val cipher = runNinebotHandshake(gatt, name)
+                    checkNotNull(cipher) { "Ninebot pairing failed" }
+                    // Treat pairing as Handshaking until a valid register reply arrives.
+                    startNinebotCryptoTelemetryLoop(cipher, gatt, attemptContext)
                     return@launch
                 }
 
@@ -1318,21 +1308,83 @@ class ScooterRepository private constructor(
         }
     }
     
-    // ------------------------------------------------------------- plaintext
-    // Stage C1: scooters that speak plain `5A A5` framing never run the crypto
-    // handshake. Everything below is that path. It is deliberately separate from
-    // the encrypted loop rather than woven into it: the two share no state except
-    // `motorInfo`, and a single loop with crypto branches is how the wrong offset
-    // got into `parseTelemetry` in the first place.
+    /**
+     * One outstanding SHU read per connection. The handshake cipher stays on this job.
+     * A successful pairing alone does not establish a usable telemetry stream.
+     */
+    private fun startNinebotCryptoTelemetryLoop(
+        cipher: NinebotCryptoCipher,
+        gatt: BluetoothGatt,
+        connection: ConnectionEpoch,
+    ) {
+        connectionResources.ifCurrent(connection.value) {
+            plaintextJob = scope.launch(ioDispatcher + connection) {
+                runNinebotPolling(NinebotEncryptedReadSession(cipher), gatt, connection)
+            }
+        }
+    }
+
+    private suspend fun runNinebotPolling(
+        session: NinebotEncryptedReadSession,
+        gatt: BluetoothGatt,
+        connection: ConnectionEpoch,
+    ) {
+        val epoch = connection.value
+        while (connection.uart.tryReceive().isSuccess) { /* discard handshake frames */ }
+        var failures = 0
+        var index = 0
+        while (currentCoroutineContext().isActive && connectionResources.boundHandle(epoch) === gatt) {
+            val (register, count) = telemetryRegisters[index]
+            index = (index + 1) % telemetryRegisters.size
+            val accepted = pollNinebotRegister(session, connection, register, count)
+            failures = if (accepted) 0 else failures + 1
+            if (failures >= PLAINTEXT_FAILURES_BEFORE_RECONNECT) {
+                retireFailedTelemetryConnection(epoch)
+                return
+            }
+            delay(PLAINTEXT_POLL_INTERVAL_MS)
+        }
+    }
+
+    private suspend fun pollNinebotRegister(
+        session: NinebotEncryptedReadSession,
+        connection: ConnectionEpoch,
+        register: Int,
+        count: Int,
+    ): Boolean {
+        try {
+            val request = session.buildRead(register, count)
+            check(submitEncryptedOnce(request, connection.value)) { "Ninebot encrypted write failed" }
+            val update = session.awaitReply(register, count, connection.uart, PLAINTEXT_REPLY_TIMEOUT_MS)
+                ?: return false
+            return connectionResources.ifCurrent(connection.value) { applyNinebotUpdate(update) } == true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("ScooterRepo", "Ninebot read-only telemetry failed: ${e.message}")
+            return false
+        }
+    }
+
+    private fun applyNinebotUpdate(update: PlaintextTelemetryMapper.Update): Boolean {
+        val motor = PlaintextTelemetryMapper.apply(_motorInfo.value, update) ?: return false
+        _motorInfo.value = motor
+        if (_connectionState.value is ConnectionState.Handshaking) {
+            logger.startSession()
+            _connectionState.value = ConnectionState.Ready
+        }
+        logger.log(motor)
+        return true
+    }
 
     /**
-     * Registers polled on a plaintext connection.
+     * Register numbers and byte counts shared by plaintext and encrypted SHU reads.
      *
      * Each entry is the register byte and the number of bytes to ask for, which is
      * the frame's argument. Read lengths come from what Scootbatt requests for the
      * same registers.
      */
-    private val plaintextRegisters: List<Pair<Int, Int>> = listOf(
+    private val telemetryRegisters: List<Pair<Int, Int>> = listOf(
         0xB5 to 2,   // speed
         0x1B to 2,   // error code
         0x3E to 2,   // frame temperature
@@ -1364,7 +1416,7 @@ class ScooterRepository private constructor(
                 var consecutiveFailures = 0
 
                 while (currentCoroutineContext().isActive && connectionResources.isCurrent(expectedEpoch) && activeGatt === gatt) {
-                    val (register, readLength) = plaintextRegisters[index % plaintextRegisters.size]
+                    val (register, readLength) = telemetryRegisters[index % telemetryRegisters.size]
                     index++
 
                     try {

@@ -1,18 +1,31 @@
 package com.m365bleapp.protocol
 
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+
 /**
  * Classic Ninebot SHU register frames inside the encrypted 5A A5 envelope.
  * Unlike FrameCodec.P2 these frames have no extra BT_ID or plaintext CRC.
  * Experimental: no on-scooter G30 verification yet.
  */
 internal object NinebotShuFrame {
-    private const val FIXED_LENGTH = 7
+    private const val FIXED_LENGTH = NinebotCryptoCipher.MIN_PLAINTEXT_LEN
     private const val TRAILER_LENGTH = 6
+    const val MAX_WIRE_LENGTH = FIXED_LENGTH + TRAILER_LENGTH + 255
+    private const val SOURCE = PlaintextRegisterSession.DEFAULT_SOURCE
+    private const val READ: Byte = 0x01
+    private const val READ_REPLY: Byte = 0x04
+
+    // The ESC also has a register at 0x3B, but only the BMS reports health there.
+    private fun device(register: Int): Byte =
+        if (register == PlaintextTelemetryMapper.REG_HEALTH) PlaintextRegisterSession.ADDRESS_BMS
+        else PlaintextRegisterSession.ADDRESS_ESC
 
     fun read(register: Int, count: Int): ByteArray {
         require(register in 0..255 && count in 1..255)
         return byteArrayOf(
-            0x5A, 0xA5.toByte(), 1, 0x3E, 0x20, 1,
+            0x5A, 0xA5.toByte(), 1, SOURCE, device(register), READ,
             register.toByte(), count.toByte()
         )
     }
@@ -27,9 +40,10 @@ internal object NinebotShuFrame {
         if (plain.size < FIXED_LENGTH ||
             plain[0] != 0x5A.toByte() || plain[1] != 0xA5.toByte()) return null
         val length = plain[2].toInt() and 255
-        if (plain.size != FIXED_LENGTH + length ||
-            plain[3] != 0x20.toByte() || plain[4] != 0x3E.toByte() ||
-            plain[5] != 1.toByte() || (plain[6].toInt() and 255) != register) return null
+        if (plain.size != FIXED_LENGTH + length) return null
+        if (plain[3] != device(register) || plain[4] != SOURCE) return null
+        if (plain[5] != READ && plain[5] != READ_REPLY) return null
+        if ((plain[6].toInt() and 255) != register) return null
         return plain.copyOfRange(FIXED_LENGTH, plain.size)
     }
 }
@@ -44,6 +58,31 @@ internal class NinebotEncryptedReadSession(private val cipher: NinebotCryptoCiph
         if (ciphertext.size != expected) return null
         return NinebotShuFrame.replyPayload(cipher.decrypt(ciphertext), register)
     }
+
+    /** All fragments and late replies share the original request's timeout. */
+    suspend fun awaitReply(
+        register: Int,
+        count: Int,
+        uart: ReceiveChannel<ByteArray>,
+        timeoutMs: Long,
+    ): PlaintextTelemetryMapper.Update? = withTimeoutOrNull(timeoutMs) {
+        val buffer = NinebotEncryptedFrameBuffer()
+        for (chunk in uart) {
+            ensureActive()
+            val frame = try {
+                buffer.push(chunk)
+            } catch (_: IllegalArgumentException) {
+                // A previous request's trailing fragment may arrive after its timeout.
+                // The buffer resets on framing errors. Keep the same deadline.
+                continue
+            } ?: continue
+            val payload = accept(register, frame) ?: continue
+            if (payload.size != count) continue
+            val update = PlaintextTelemetryMapper.decode(register, payload)
+            if (update !is PlaintextTelemetryMapper.Update.Ignored) return@withTimeoutOrNull update
+        }
+        null
+    }
 }
 
 /**
@@ -56,9 +95,9 @@ internal class NinebotEncryptedFrameBuffer {
 
     fun push(chunk: ByteArray): ByteArray? {
         if (chunk.isEmpty()) return null
-        if (pending.size + chunk.size > 268) {
+        if (chunk.size > NinebotShuFrame.MAX_WIRE_LENGTH - pending.size) {
             pending = ByteArray(0)
-            throw IllegalArgumentException("Ninebot encrypted frame exceeds 268 bytes")
+            throw IllegalArgumentException("Ninebot encrypted frame exceeds the wire length limit")
         }
         pending += chunk
         if (pending[0] != 0x5A.toByte() ||

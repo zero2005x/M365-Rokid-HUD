@@ -58,11 +58,11 @@ class NinebotCryptoCipher private constructor(
             0xDE.toByte(), 0x56, 0x00, 0x2B, 0x3B, 0x34, 0x78, 0x0A, 0x5D,
         )
 
-        /** Bytes a frame gains over its plaintext (`3 + payload + 6`). */
+        /** Minimum wire size, including the three-byte header and six-byte trailer. */
         const val FRAME_OVERHEAD = 9
 
-        /** Smallest legal frame. */
-        const val MIN_FRAME_LEN = 7 // 5A A5 + length + 4-byte inner command; six bytes are appended by encrypt()
+        /** The header and four-byte SHU command are present even with no data. */
+        const val MIN_PLAINTEXT_LEN = 7
 
         /** Nonce domain-separation byte for the payload keystream. */
         private const val NONCE_TAG_PAYLOAD: Byte = 0x01
@@ -203,8 +203,8 @@ class NinebotCryptoCipher private constructor(
      * @throws IllegalArgumentException when the frame is too short or has bad sync.
      */
     fun encrypt(src: ByteArray): ByteArray {
-        require(src.size >= MIN_FRAME_LEN) {
-            "frame too short: ${src.size} bytes (minimum $MIN_FRAME_LEN)"
+        require(src.size >= MIN_PLAINTEXT_LEN) {
+            "frame too short: ${src.size} bytes (minimum $MIN_PLAINTEXT_LEN)"
         }
         require(src[0] == SYNC[0] && src[1] == SYNC[1]) {
             "bad sync: %02x %02x".format(src[0], src[1])
@@ -251,8 +251,8 @@ class NinebotCryptoCipher private constructor(
      * otherwise reuse a keystream position.
      */
     fun decrypt(src: ByteArray): ByteArray {
-        require(src.size >= MIN_FRAME_LEN) {
-            "frame too short: ${src.size} bytes (minimum $MIN_FRAME_LEN)"
+        require(src.size >= FRAME_OVERHEAD) {
+            "frame too short: ${src.size} bytes (minimum $FRAME_OVERHEAD)"
         }
         require(src[0] == SYNC[0] && src[1] == SYNC[1]) {
             "bad sync: %02x %02x".format(src[0], src[1])
